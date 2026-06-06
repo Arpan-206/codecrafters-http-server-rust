@@ -1,26 +1,38 @@
 use std::io::{BufRead, BufReader, Write};
-#[allow(unused_imports)]
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 
 fn main() {
-    // You can use print statements as follows for debugging, they'll be visible when running tests.
-
     let listener = TcpListener::bind("127.0.0.1:4221").unwrap();
+
     for stream in listener.incoming() {
         match stream {
-            Ok(mut _stream) => {
-                let buf_reader = BufReader::new(&_stream);
-                let request_line = buf_reader.lines().next().unwrap().unwrap();
-                let response = if "GET / HTTP/1.1" == request_line {
-                    "HTTP/1.1 200 OK\r\n\r\n"
-                } else {
-                    "HTTP/1.1 404 Not Found\r\n\r\n"
-                };
-                _stream.write(response.as_bytes()).unwrap();
-            }
-            Err(e) => {
-                println!("error: {}", e);
-            }
+            Ok(stream) => handle_connection(stream),
+            Err(e) => eprintln!("Connection error: {e}"),
         }
+    }
+}
+
+fn handle_connection(mut stream: TcpStream) {
+    let buf_reader = BufReader::new(&stream);
+    let request_line = match buf_reader.lines().next() {
+        Some(Ok(line)) => line,
+        _ => return,
+    };
+    let mut parts = request_line.split_whitespace();
+    let _method = parts.next().unwrap_or("");
+    let path    = parts.next().unwrap_or("/");
+    let (status, body) = match path {
+        "/"                          => ("HTTP/1.1 200 OK", String::new()),
+        p if p.starts_with("/echo/") => ("HTTP/1.1 200 OK", p.trim_start_matches("/echo/").to_string()),
+        _                            => ("HTTP/1.1 404 Not Found", String::new()),
+    };
+
+    let response = format!(
+        "{status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+
+    if let Err(e) = stream.write_all(response.as_bytes()) {
+        eprintln!("Write error: {e}");
     }
 }
