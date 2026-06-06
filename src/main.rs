@@ -43,53 +43,63 @@ fn main() {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, directory: &str) {
+fn handle_connection(stream: TcpStream, directory: &str) {
+    let mut write_half = stream.try_clone().expect("failed to clone stream");
     let mut reader = BufReader::new(&stream);
-    let req = match parse_request(&mut reader) {
-        Some(r) => r,
-        None => return,
-    };
 
-    println!("Request: {} {} {:#?}", req.method, req.path, req.headers);
+    loop {
+        let req = match parse_request(&mut reader) {
+            Some(r) => r,
+            None    => return,
+        };
 
-    let resp = match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/") => handle_get_index(),
-        ("GET", p) if p.starts_with("/echo/") => handle_get_echo(p, &req.headers),
-        ("GET", "/user-agent") => handle_get_user_agent(&req.headers),
-        ("GET", p) if p.starts_with("/files/") => handle_get_file(p, directory),
-        ("POST", p) if p.starts_with("/files/") => {
-            let body = read_body(&mut reader, &req.headers);
-            handle_post_file(p, directory, &body)
+        let close = req.headers
+            .get("connection")
+            .map(|v| v.to_lowercase() == "close")
+            .unwrap_or(false);
+
+        let resp = match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/")                             => handle_get_index(),
+            ("GET", p) if p.starts_with("/echo/")   => handle_get_echo(p, &req.headers),
+            ("GET", "/user-agent")                  => handle_get_user_agent(&req.headers),
+            ("GET", p) if p.starts_with("/files/")  => handle_get_file(p, directory),
+            ("POST", p) if p.starts_with("/files/") => {
+                let body = read_body(&mut reader, &req.headers);
+                handle_post_file(p, directory, &body)
+            }
+            _ => handle_get_404(),
+        };
+
+        let connection_header = if close { "Connection: close" } else { "Connection: keep-alive" };
+
+        let mut header_str = format!(
+            "{}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}",
+            resp.status, resp.content_type, resp.body.len(), connection_header
+        );
+        for h in &resp.extra_headers {
+            header_str.push_str("\r\n");
+            header_str.push_str(h);
         }
-        _ => handle_get_404(),
-    };
+        header_str.push_str("\r\n\r\n");
 
-    let mut header_str = format!(
-        "{}\r\nContent-Type: {}\r\nContent-Length: {}",
-        resp.status,
-        resp.content_type,
-        resp.body.len()
-    );
-    for h in &resp.extra_headers {
-        header_str.push_str("\r\n");
-        header_str.push_str(h);
-    }
-    header_str.push_str("\r\n\r\n");
+        let mut response = header_str.into_bytes();
+        response.extend_from_slice(&resp.body);
 
-    let mut response = header_str.into_bytes();
-    response.extend_from_slice(&resp.body);
+        if write_half.write_all(&response).is_err() { // write_half, not stream
+            return;
+        }
 
-    if let Err(e) = stream.write_all(&response) {
-        eprintln!("Write error: {e}");
+        if close { return; }
     }
 }
 
-fn parse_request(reader: &mut BufReader<&TcpStream>) -> Option<Request> {
+// impl Read instead of &TcpStream — works with any reader
+fn parse_request(reader: &mut BufReader<impl Read>) -> Option<Request> {
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
     let mut parts = line.trim_end().split_whitespace();
     let method = parts.next()?.to_string();
-    let path = parts.next()?.to_string();
+    let path   = parts.next()?.to_string();
 
     let mut headers = HashMap::new();
     loop {
@@ -98,9 +108,7 @@ fn parse_request(reader: &mut BufReader<&TcpStream>) -> Option<Request> {
             Ok(0) | Err(_) => break,
             Ok(_) => {
                 let trimmed = line.trim_end();
-                if trimmed.is_empty() {
-                    break;
-                }
+                if trimmed.is_empty() { break; }
                 if let Some((key, value)) = trimmed.split_once(':') {
                     headers.insert(key.trim().to_lowercase(), value.trim().to_string());
                 }
@@ -108,14 +116,10 @@ fn parse_request(reader: &mut BufReader<&TcpStream>) -> Option<Request> {
         }
     }
 
-    Some(Request {
-        method,
-        path,
-        headers,
-    })
+    Some(Request { method, path, headers })
 }
 
-fn read_body(reader: &mut BufReader<&TcpStream>, headers: &HashMap<String, String>) -> Vec<u8> {
+fn read_body(reader: &mut BufReader<impl Read>, headers: &HashMap<String, String>) -> Vec<u8> {
     let content_length = headers
         .get("content-length")
         .and_then(|v| v.parse::<usize>().ok())
@@ -125,28 +129,18 @@ fn read_body(reader: &mut BufReader<&TcpStream>, headers: &HashMap<String, Strin
     reader.read_exact(&mut body).unwrap_or(());
     body
 }
+
 fn handle_get_index() -> Response {
-    Response {
-        status: "HTTP/1.1 200 OK",
-        content_type: "text/plain",
-        extra_headers: vec![],
-        body: vec![],
-    }
+    Response { status: "HTTP/1.1 200 OK", content_type: "text/plain", extra_headers: vec![], body: vec![] }
 }
 
 fn handle_get_404() -> Response {
-    Response {
-        status: "HTTP/1.1 404 Not Found",
-        content_type: "text/plain",
-        extra_headers: vec![],
-        body: vec![],
-    }
+    Response { status: "HTTP/1.1 404 Not Found", content_type: "text/plain", extra_headers: vec![], body: vec![] }
 }
 
 fn handle_get_echo(path: &str, headers: &HashMap<String, String>) -> Response {
     let text = path.trim_start_matches("/echo/").as_bytes().to_vec();
-    let accepts_gzip = headers
-        .get("accept-encoding")
+    let accepts_gzip = headers.get("accept-encoding")
         .map(|v| v.contains("gzip"))
         .unwrap_or(false);
 
@@ -158,60 +152,31 @@ fn handle_get_echo(path: &str, headers: &HashMap<String, String>) -> Response {
             body: gzip_compress(&text),
         }
     } else {
-        Response {
-            status: "HTTP/1.1 200 OK",
-            content_type: "text/plain",
-            extra_headers: vec![],
-            body: text,
-        }
+        Response { status: "HTTP/1.1 200 OK", content_type: "text/plain", extra_headers: vec![], body: text }
     }
 }
 
 fn handle_get_user_agent(headers: &HashMap<String, String>) -> Response {
     let ua = headers.get("user-agent").cloned().unwrap_or_default();
-    Response {
-        status: "HTTP/1.1 200 OK",
-        content_type: "text/plain",
-        extra_headers: vec![],
-        body: ua.into_bytes(),
-    }
+    Response { status: "HTTP/1.1 200 OK", content_type: "text/plain", extra_headers: vec![], body: ua.into_bytes() }
 }
 
 fn handle_get_file(path: &str, directory: &str) -> Response {
     let file_path = std::path::Path::new(directory).join(path.trim_start_matches("/files/"));
     match fs::read(&file_path) {
-        Ok(bytes) => Response {
-            status: "HTTP/1.1 200 OK",
-            content_type: "application/octet-stream",
-            extra_headers: vec![],
-            body: bytes,
-        },
-        Err(_) => Response {
-            status: "HTTP/1.1 404 Not Found",
-            content_type: "text/plain",
-            extra_headers: vec![],
-            body: vec![],
-        },
+        Ok(bytes) => Response { status: "HTTP/1.1 200 OK", content_type: "application/octet-stream", extra_headers: vec![], body: bytes },
+        Err(_)    => Response { status: "HTTP/1.1 404 Not Found", content_type: "text/plain", extra_headers: vec![], body: vec![] },
     }
 }
 
 fn handle_post_file(path: &str, directory: &str, data: &[u8]) -> Response {
     let file_path = std::path::Path::new(directory).join(path.trim_start_matches("/files/"));
     match fs::write(&file_path, data) {
-        Ok(_) => Response {
-            status: "HTTP/1.1 201 Created",
-            content_type: "text/plain",
-            extra_headers: vec![],
-            body: vec![],
-        },
-        Err(_) => Response {
-            status: "HTTP/1.1 500 Internal Server Error",
-            content_type: "text/plain",
-            extra_headers: vec![],
-            body: vec![],
-        },
+        Ok(_)  => Response { status: "HTTP/1.1 201 Created", content_type: "text/plain", extra_headers: vec![], body: vec![] },
+        Err(_) => Response { status: "HTTP/1.1 500 Internal Server Error", content_type: "text/plain", extra_headers: vec![], body: vec![] },
     }
 }
+
 fn gzip_compress(data: &[u8]) -> Vec<u8> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(data).unwrap();
