@@ -1,3 +1,4 @@
+use std::io::Write;
 #[allow(unused_imports)]
 use std::net::TcpListener;
 
@@ -8,8 +9,9 @@ fn main() {
 
     for stream in listener.incoming() {
         match stream {
-            Ok(_stream) => {
-                println!("accepted new connection");
+            Ok(mut _stream) => {
+                let response = b"HTTP/1.1 200 OK\r\n\r\n";
+                _stream.write(response).unwrap();
             }
             Err(e) => {
                 println!("error: {}", e);
