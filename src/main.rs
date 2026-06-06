@@ -64,8 +64,8 @@ async fn handle_connection(stream: TcpStream, directory: &str) {
 
         let resp = match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/")                             => handle_get_index(),
-            ("GET", p) if p.starts_with("/echo/")   => handle_get_echo(p, &req.headers),
-            ("GET", "/user-agent")                  => handle_get_user_agent(&req.headers),
+            ("GET", p) if p.starts_with("/echo/")   => handle_get_echo(p, &req.headers).await,
+            ("GET", "/user-agent")                  => handle_get_user_agent(&req.headers).await,
             ("GET", p) if p.starts_with("/files/")  => handle_get_file(p, directory).await,
             ("POST", p) if p.starts_with("/files/") => {
                 let body = read_body(&mut reader, &req.headers).await;
@@ -146,25 +146,27 @@ fn handle_get_404() -> Response {
     Response { status: "HTTP/1.1 404 Not Found", content_type: "text/plain", extra_headers: vec![], body: vec![] }
 }
 
-fn handle_get_echo(path: &str, headers: &HashMap<String, String>) -> Response {
+async fn handle_get_echo(path: &str, headers: &HashMap<String, String>) -> Response {
     let text = path.trim_start_matches("/echo/").as_bytes().to_vec();
     let accepts_gzip = headers.get("accept-encoding")
         .map(|v| v.contains("gzip"))
         .unwrap_or(false);
-
     if accepts_gzip {
+        let compressed = tokio::task::spawn_blocking(move || gzip_compress(&text))
+            .await
+            .unwrap();
         Response {
             status: "HTTP/1.1 200 OK",
             content_type: "text/plain",
             extra_headers: vec!["Content-Encoding: gzip"],
-            body: gzip_compress(&text),
+            body: compressed,
         }
     } else {
         Response { status: "HTTP/1.1 200 OK", content_type: "text/plain", extra_headers: vec![], body: text }
     }
 }
 
-fn handle_get_user_agent(headers: &HashMap<String, String>) -> Response {
+async fn handle_get_user_agent(headers: &HashMap<String, String>) -> Response {
     let ua = headers.get("user-agent").cloned().unwrap_or_default();
     Response { status: "HTTP/1.1 200 OK", content_type: "text/plain", extra_headers: vec![], body: ua.into_bytes() }
 }
