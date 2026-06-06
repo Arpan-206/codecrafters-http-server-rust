@@ -1,12 +1,13 @@
 use clap::Parser;
 use flate2::Compression;
-use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use std::collections::HashMap;
-use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
+use tokio::fs;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 
 #[derive(Parser)]
 struct Args {
@@ -27,28 +28,31 @@ struct Response {
     body: Vec<u8>,
 }
 
-fn main() {
+#[tokio::main]
+async fn main() {
     let args = Args::parse();
     let directory = Arc::new(args.directory);
-    let listener = TcpListener::bind("127.0.0.1:4221").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:4221").await.unwrap();
 
-    for stream in listener.incoming() {
-        let directory = Arc::clone(&directory);
-        match stream {
-            Ok(stream) => {
-                std::thread::spawn(move || handle_connection(stream, &directory));
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let directory = Arc::clone(&directory);
+                tokio::spawn(async move {
+                    handle_connection(stream, &directory).await;
+                });
             }
             Err(e) => eprintln!("Connection error: {e}"),
         }
     }
 }
 
-fn handle_connection(stream: TcpStream, directory: &str) {
-    let mut write_half = stream.try_clone().expect("failed to clone stream");
-    let mut reader = BufReader::new(&stream);
+async fn handle_connection(stream: TcpStream, directory: &str) {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
 
     loop {
-        let req = match parse_request(&mut reader) {
+        let req = match parse_request(&mut reader).await {
             Some(r) => r,
             None    => return,
         };
@@ -62,10 +66,10 @@ fn handle_connection(stream: TcpStream, directory: &str) {
             ("GET", "/")                             => handle_get_index(),
             ("GET", p) if p.starts_with("/echo/")   => handle_get_echo(p, &req.headers),
             ("GET", "/user-agent")                  => handle_get_user_agent(&req.headers),
-            ("GET", p) if p.starts_with("/files/")  => handle_get_file(p, directory),
+            ("GET", p) if p.starts_with("/files/")  => handle_get_file(p, directory).await,
             ("POST", p) if p.starts_with("/files/") => {
-                let body = read_body(&mut reader, &req.headers);
-                handle_post_file(p, directory, &body)
+                let body = read_body(&mut reader, &req.headers).await;
+                handle_post_file(p, directory, &body).await
             }
             _ => handle_get_404(),
         };
@@ -85,7 +89,7 @@ fn handle_connection(stream: TcpStream, directory: &str) {
         let mut response = header_str.into_bytes();
         response.extend_from_slice(&resp.body);
 
-        if write_half.write_all(&response).is_err() { // write_half, not stream
+        if write_half.write_all(&response).await.is_err() {
             return;
         }
 
@@ -93,10 +97,11 @@ fn handle_connection(stream: TcpStream, directory: &str) {
     }
 }
 
-// impl Read instead of &TcpStream — works with any reader
-fn parse_request(reader: &mut BufReader<impl Read>) -> Option<Request> {
+async fn parse_request(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> Option<Request> {
     let mut line = String::new();
-    reader.read_line(&mut line).ok()?;
+    reader.read_line(&mut line).await.ok()?;
+    if line.is_empty() { return None; }
+
     let mut parts = line.trim_end().split_whitespace();
     let method = parts.next()?.to_string();
     let path   = parts.next()?.to_string();
@@ -104,7 +109,7 @@ fn parse_request(reader: &mut BufReader<impl Read>) -> Option<Request> {
     let mut headers = HashMap::new();
     loop {
         let mut line = String::new();
-        match reader.read_line(&mut line) {
+        match reader.read_line(&mut line).await {
             Ok(0) | Err(_) => break,
             Ok(_) => {
                 let trimmed = line.trim_end();
@@ -119,14 +124,17 @@ fn parse_request(reader: &mut BufReader<impl Read>) -> Option<Request> {
     Some(Request { method, path, headers })
 }
 
-fn read_body(reader: &mut BufReader<impl Read>, headers: &HashMap<String, String>) -> Vec<u8> {
+async fn read_body(
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    headers: &HashMap<String, String>,
+) -> Vec<u8> {
     let content_length = headers
         .get("content-length")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
 
     let mut body = vec![0u8; content_length];
-    reader.read_exact(&mut body).unwrap_or(());
+    let _ = reader.read_exact(&mut body).await;
     body
 }
 
@@ -161,17 +169,17 @@ fn handle_get_user_agent(headers: &HashMap<String, String>) -> Response {
     Response { status: "HTTP/1.1 200 OK", content_type: "text/plain", extra_headers: vec![], body: ua.into_bytes() }
 }
 
-fn handle_get_file(path: &str, directory: &str) -> Response {
-    let file_path = std::path::Path::new(directory).join(path.trim_start_matches("/files/"));
-    match fs::read(&file_path) {
+async fn handle_get_file(path: &str, directory: &str) -> Response {
+    let file_path = Path::new(directory).join(path.trim_start_matches("/files/"));
+    match fs::read(&file_path).await {
         Ok(bytes) => Response { status: "HTTP/1.1 200 OK", content_type: "application/octet-stream", extra_headers: vec![], body: bytes },
         Err(_)    => Response { status: "HTTP/1.1 404 Not Found", content_type: "text/plain", extra_headers: vec![], body: vec![] },
     }
 }
 
-fn handle_post_file(path: &str, directory: &str, data: &[u8]) -> Response {
-    let file_path = std::path::Path::new(directory).join(path.trim_start_matches("/files/"));
-    match fs::write(&file_path, data) {
+async fn handle_post_file(path: &str, directory: &str, data: &[u8]) -> Response {
+    let file_path = Path::new(directory).join(path.trim_start_matches("/files/"));
+    match fs::write(&file_path, data).await {
         Ok(_)  => Response { status: "HTTP/1.1 201 Created", content_type: "text/plain", extra_headers: vec![], body: vec![] },
         Err(_) => Response { status: "HTTP/1.1 500 Internal Server Error", content_type: "text/plain", extra_headers: vec![], body: vec![] },
     }
@@ -181,11 +189,4 @@ fn gzip_compress(data: &[u8]) -> Vec<u8> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(data).unwrap();
     encoder.finish().unwrap()
-}
-
-fn gzip_decompress(data: &[u8]) -> Vec<u8> {
-    let mut decoder = GzDecoder::new(data);
-    let mut out = Vec::new();
-    decoder.read_to_end(&mut out).unwrap();
-    out
 }
